@@ -339,3 +339,23 @@ def test_offset_fusion_stays_near_prior_with_noise_vision():
         assert g["delta_logloss_lo"] <= g["delta_logloss"] <= g["delta_logloss_hi"]
         assert np.allclose(fus.per_pitch[k]["log_loss"].mean(), g["log_loss"], atol=1e-5)
 
+
+
+def test_within_game_centering_lets_gmm_find_signal():
+    """A loud game-level offset dominates the raw features; centering within game removes it,
+    so the GMM can find the pitch split. The probe on the raw embedding does about as well
+    as LightGBM on the raw features (both are held back by the offset)."""
+    from pitchscout import glove
+    rng = np.random.default_rng(0)
+    games = np.repeat(np.arange(30), 12)
+    yb = rng.integers(0, 2, len(games))
+    offset = rng.normal(0, 6, (30, 3))[games]
+    X = pd.DataFrame(offset + rng.normal(0, 0.5, (len(yb), 3)), columns=["a", "b", "c"])
+    X["a"] += yb * 3.0
+    X["b"] += yb * 3.0
+    m = glove.test_feature_set(X, yb, games, n_perm=0, n_boot=0)
+    assert m["ari_centered"] > m["ari"] + 0.3
+    assert m["probe_auc_centered"] > 0.9
+    assert abs(m["probe_auc"] - m["auc"]) < 0.1
+    c = glove.center_within(X.to_numpy(), games)
+    assert np.allclose(pd.DataFrame(c).groupby(games).mean().to_numpy(), 0)

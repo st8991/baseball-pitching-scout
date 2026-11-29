@@ -13,6 +13,9 @@ The test reports, for glove features vs a body-without-glove control:
     a game) and a free shuffle across all pitches (kept for comparison)
   * unsupervised: k=2 Gaussian mixture on the same features, ARI / NMI / purity, each with
     a within-game permutation p-value (clusters fixed, labels shuffled; no refit)
+  * a linear probe (logistic regression on the label-free scaler+PCA embedding, fit inside
+    each training fold) and the GMM / probe again after centering each feature within game,
+    to tell "the embedding lost the signal" apart from "game-level shifts drown it out"
 """
 from __future__ import annotations
 
@@ -24,8 +27,10 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score, roc_auc_score
 from sklearn.mixture import GaussianMixture
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from .pose import PoseTrack, normalize_all, read_frames, resample
@@ -255,6 +260,37 @@ def ari_ceiling(auc: float, pos_rate: float, n: int, n_draws: int = 200, seed: i
     return float(np.mean(out))
 
 
+def center_within(Xv: np.ndarray, games: np.ndarray) -> np.ndarray:
+    """Subtract each feature's mean within its game, removing game-level camera/light shifts."""
+    df = pd.DataFrame(Xv)
+    return (df - df.groupby(np.asarray(games)).transform("mean")).to_numpy()
+
+
+def _n_pc(Xv: np.ndarray) -> int:
+    return max(1, min(8, Xv.shape[1], len(Xv) - 1))
+
+
+def _gmm_clusters(Xv: np.ndarray) -> np.ndarray:
+    """2-cluster GMM on standardized, PCA-reduced features, no labels."""
+    Z = StandardScaler().fit_transform(Xv)
+    Z = PCA(_n_pc(Xv), random_state=0).fit_transform(Z)
+    return GaussianMixture(2, covariance_type="full", random_state=0, n_init=5).fit_predict(Z)
+
+
+def _probe_auc(Xv: np.ndarray, yb: np.ndarray, fold: np.ndarray) -> float:
+    """Linear probe: logistic regression on the label-free embedding (scaler + PCA, the same
+    one the GMM uses), all fit inside each training fold of the game-grouped split."""
+    p = np.full(len(yb), yb.mean())
+    for f in np.unique(fold):
+        tr, te = fold != f, fold == f
+        if len(np.unique(yb[tr])) < 2:
+            continue
+        m = make_pipeline(StandardScaler(), PCA(_n_pc(Xv[tr]), random_state=0),
+                          LogisticRegression(max_iter=1000))
+        p[te] = m.fit(Xv[tr], yb[tr]).predict_proba(Xv[te])[:, 1]
+    return float(roc_auc_score(yb, p))
+
+
 def _perm_null(Xv, yb, fold, perms, seed) -> np.ndarray:
     from joblib import Parallel, delayed
     return np.array(Parallel(n_jobs=-1)(
@@ -280,9 +316,14 @@ def test_feature_set(X: pd.DataFrame, yb: np.ndarray, games: np.ndarray, n_perm:
     null_free = (_perm_null(Xv, yb, fold, [rng.permutation(yb) for _ in range(n_perm)], seed)
                  if free_shuffle else np.array([]))
     # Unsupervised: 2-cluster GMM on standardized, PCA-reduced features, no labels.
-    Z = StandardScaler().fit_transform(Xv)
-    Z = PCA(min(8, Z.shape[1], len(Z) - 1), random_state=0).fit_transform(Z)
-    c = GaussianMixture(2, covariance_type="full", random_state=0, n_init=5).fit_predict(Z)
+    c = _gmm_clusters(Xv)
+    # Does the label-free embedding keep the signal (probe), and does removing game-level
+    # shifts let the GMM find it (centered)?
+    Xc = center_within(Xv, games)
+    c_cen = _gmm_clusters(Xc)
+    probe = {"probe_auc": _probe_auc(Xv, yb, fold), "probe_auc_centered": _probe_auc(Xc, yb, fold),
+             "ari_centered": float(adjusted_rand_score(yb, c_cen)),
+             "nmi_centered": float(normalized_mutual_info_score(yb, c_cen))}
     # Score the supervised partition with the same metrics, plus the best ARI any 2-way
     # split could reach at this AUC, so AUC and ARI can be read on one scale.
     sup = (p > 0.5).astype(int)
@@ -297,7 +338,7 @@ def test_feature_set(X: pd.DataFrame, yb: np.ndarray, games: np.ndarray, n_perm:
         "perm_p": pv(null), "perm_p_free": pv(null_free) if len(null_free) else float("nan"),
         "null_auc_95": float(np.quantile(null, 0.95)) if len(null) else float("nan"),
         "ari": float(adjusted_rand_score(yb, c)), "nmi": float(normalized_mutual_info_score(yb, c)),
-        "purity": _purity(yb, c), **cl_p, **sup_metrics, "n_features": int(X.shape[1]),
+        "purity": _purity(yb, c), **cl_p, **sup_metrics, **probe, "n_features": int(X.shape[1]),
     }
     return (out, p) if return_proba else out
 
